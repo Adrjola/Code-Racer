@@ -103,11 +103,20 @@ public class SoloAttemptService {
       return new ProgressResult(attempt, canonicalCodePoints.length);
     }
 
+    attempt = ensureActive(attempt, now);
+    if (activeAttemptStateStore.get(attempt.getId()).isEmpty()) {
+      return recoverMissingLiveState(attemptId, userId, canonicalCodePoints.length);
+    }
+
+    return applyProgress(attempt, userId, sequence, rawDelta, canonicalCodePoints, now);
+  }
+
+  private SoloAttempt ensureActive(SoloAttempt attempt, Instant now) {
     if (attempt.getState() == SoloAttemptState.COUNTDOWN) {
       if (now.isBefore(attempt.getStartedAt())) {
         throw new SoloAttemptNotActiveException("Attempt has not started yet");
       }
-      attempt = lifecycleService.activate(attemptId);
+      attempt = lifecycleService.activate(attempt.getId());
       activeAttemptStateStore.register(attempt.getId(), attempt.getStartedAt());
     }
 
@@ -115,17 +124,25 @@ public class SoloAttemptService {
       throw new SoloAttemptNotActiveException(
           "Attempt is not active (state=" + attempt.getState() + ")");
     }
+    return attempt;
+  }
 
-    if (activeAttemptStateStore.get(attempt.getId()).isEmpty()) {
-      SoloAttempt refreshed = getOwnedAttempt(attemptId, userId);
-      if (refreshed.getState() == SoloAttemptState.COMPLETED) {
-        return new ProgressResult(refreshed, canonicalCodePoints.length);
-      }
-      lifecycleService.invalidate(attempt.getId());
-      throw new SoloAttemptNotActiveException(
-          "Live progress state unavailable; attempt invalidated");
+  private ProgressResult recoverMissingLiveState(UUID attemptId, UUID userId, int canonicalLength) {
+    SoloAttempt refreshed = getOwnedAttempt(attemptId, userId);
+    if (refreshed.getState() == SoloAttemptState.COMPLETED) {
+      return new ProgressResult(refreshed, canonicalLength);
     }
+    lifecycleService.invalidate(attemptId);
+    throw new SoloAttemptNotActiveException("Live progress state unavailable; attempt invalidated");
+  }
 
+  private ProgressResult applyProgress(
+      SoloAttempt attempt,
+      UUID userId,
+      long sequence,
+      String rawDelta,
+      int[] canonicalCodePoints,
+      Instant now) {
     int[] deltaCodePoints =
         CanonicalText.toCodePoints(CanonicalText.canonicalizeLineEndings(rawDelta));
     ActiveProgress progress;
@@ -140,7 +157,7 @@ public class SoloAttemptService {
               now);
     } catch (ProgressSequenceException e) {
       // The other copy of this batch may have finished the race and cleared the state.
-      SoloAttempt finished = getOwnedAttempt(attemptId, userId);
+      SoloAttempt finished = getOwnedAttempt(attempt.getId(), userId);
       if (finished.getState() == SoloAttemptState.COMPLETED) {
         return new ProgressResult(finished, canonicalCodePoints.length);
       }
@@ -151,16 +168,22 @@ public class SoloAttemptService {
       return new ProgressResult(attempt, progress.acceptedOffset());
     }
 
+    return completeAttempt(attempt, userId, canonicalCodePoints.length, now);
+  }
+
+  private ProgressResult completeAttempt(
+      SoloAttempt attempt, UUID userId, int canonicalLength, Instant now) {
+    UUID attemptId = attempt.getId();
     SoloAttemptResult result =
-        resultCalculator.calculate(attempt.getStartedAt(), now, canonicalCodePoints.length);
+        resultCalculator.calculate(attempt.getStartedAt(), now, canonicalLength);
     try {
       SoloAttempt completed =
           lifecycleService.tryComplete(attemptId, now, result.durationMs(), result.cpm());
-      activeAttemptStateStore.remove(attempt.getId());
-      return new ProgressResult(completed, canonicalCodePoints.length);
+      activeAttemptStateStore.remove(attemptId);
+      return new ProgressResult(completed, canonicalLength);
     } catch (OptimisticLockingFailureException | IllegalSoloAttemptStateTransitionException e) {
-      activeAttemptStateStore.remove(attempt.getId());
-      return new ProgressResult(getOwnedAttempt(attemptId, userId), canonicalCodePoints.length);
+      activeAttemptStateStore.remove(attemptId);
+      return new ProgressResult(getOwnedAttempt(attemptId, userId), canonicalLength);
     }
   }
 
