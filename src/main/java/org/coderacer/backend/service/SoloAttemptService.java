@@ -4,6 +4,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import org.coderacer.backend.enums.SnippetLifecycle;
 import org.coderacer.backend.enums.SoloAttemptState;
@@ -99,15 +100,25 @@ public class SoloAttemptService {
         CanonicalText.toCodePoints(
             CanonicalText.canonicalizeLineEndings(attempt.getCodeSnippet().getSource()));
 
-    if (attempt.getState() == SoloAttemptState.COMPLETED) {
-      return new ProgressResult(attempt, canonicalCodePoints.length);
+    Optional<ProgressResult> completed = completedResult(attempt, canonicalCodePoints.length);
+    if (completed.isPresent()) {
+      return completed.get();
     }
 
+    attempt = ensureActive(attempt, now);
+    if (activeAttemptStateStore.get(attempt.getId()).isEmpty()) {
+      return recoverMissingLiveState(attemptId, userId, canonicalCodePoints.length);
+    }
+
+    return applyProgress(attempt, userId, sequence, rawDelta, canonicalCodePoints, now);
+  }
+
+  private SoloAttempt ensureActive(SoloAttempt attempt, Instant now) {
     if (attempt.getState() == SoloAttemptState.COUNTDOWN) {
       if (now.isBefore(attempt.getStartedAt())) {
         throw new SoloAttemptNotActiveException("Attempt has not started yet");
       }
-      attempt = lifecycleService.activate(attemptId);
+      attempt = lifecycleService.activate(attempt.getId());
       activeAttemptStateStore.register(attempt.getId(), attempt.getStartedAt());
     }
 
@@ -115,17 +126,26 @@ public class SoloAttemptService {
       throw new SoloAttemptNotActiveException(
           "Attempt is not active (state=" + attempt.getState() + ")");
     }
+    return attempt;
+  }
 
-    if (activeAttemptStateStore.get(attempt.getId()).isEmpty()) {
-      SoloAttempt refreshed = getOwnedAttempt(attemptId, userId);
-      if (refreshed.getState() == SoloAttemptState.COMPLETED) {
-        return new ProgressResult(refreshed, canonicalCodePoints.length);
-      }
-      lifecycleService.invalidate(attempt.getId());
-      throw new SoloAttemptNotActiveException(
-          "Live progress state unavailable; attempt invalidated");
+  private ProgressResult recoverMissingLiveState(UUID attemptId, UUID userId, int canonicalLength) {
+    Optional<ProgressResult> completed =
+        completedResult(getOwnedAttempt(attemptId, userId), canonicalLength);
+    if (completed.isPresent()) {
+      return completed.get();
     }
+    lifecycleService.invalidate(attemptId);
+    throw new SoloAttemptNotActiveException("Live progress state unavailable; attempt invalidated");
+  }
 
+  private ProgressResult applyProgress(
+      SoloAttempt attempt,
+      UUID userId,
+      long sequence,
+      String rawDelta,
+      int[] canonicalCodePoints,
+      Instant now) {
     int[] deltaCodePoints =
         CanonicalText.toCodePoints(CanonicalText.canonicalizeLineEndings(rawDelta));
     ActiveProgress progress;
@@ -140,27 +160,38 @@ public class SoloAttemptService {
               now);
     } catch (ProgressSequenceException e) {
       // The other copy of this batch may have finished the race and cleared the state.
-      SoloAttempt finished = getOwnedAttempt(attemptId, userId);
-      if (finished.getState() == SoloAttemptState.COMPLETED) {
-        return new ProgressResult(finished, canonicalCodePoints.length);
-      }
-      throw e;
+      return completedResult(getOwnedAttempt(attempt.getId(), userId), canonicalCodePoints.length)
+          .orElseThrow(() -> e);
     }
 
     if (progress.acceptedOffset() < canonicalCodePoints.length) {
       return new ProgressResult(attempt, progress.acceptedOffset());
     }
 
+    return completeAttempt(attempt, userId, canonicalCodePoints.length, now);
+  }
+
+  private static Optional<ProgressResult> completedResult(
+      SoloAttempt attempt, int canonicalLength) {
+    if (attempt.getState() == SoloAttemptState.COMPLETED) {
+      return Optional.of(new ProgressResult(attempt, canonicalLength));
+    }
+    return Optional.empty();
+  }
+
+  private ProgressResult completeAttempt(
+      SoloAttempt attempt, UUID userId, int canonicalLength, Instant now) {
+    UUID attemptId = attempt.getId();
     SoloAttemptResult result =
-        resultCalculator.calculate(attempt.getStartedAt(), now, canonicalCodePoints.length);
+        resultCalculator.calculate(attempt.getStartedAt(), now, canonicalLength);
     try {
       SoloAttempt completed =
           lifecycleService.tryComplete(attemptId, now, result.durationMs(), result.cpm());
-      activeAttemptStateStore.remove(attempt.getId());
-      return new ProgressResult(completed, canonicalCodePoints.length);
+      activeAttemptStateStore.remove(attemptId);
+      return new ProgressResult(completed, canonicalLength);
     } catch (OptimisticLockingFailureException | IllegalSoloAttemptStateTransitionException e) {
-      activeAttemptStateStore.remove(attempt.getId());
-      return new ProgressResult(getOwnedAttempt(attemptId, userId), canonicalCodePoints.length);
+      activeAttemptStateStore.remove(attemptId);
+      return new ProgressResult(getOwnedAttempt(attemptId, userId), canonicalLength);
     }
   }
 

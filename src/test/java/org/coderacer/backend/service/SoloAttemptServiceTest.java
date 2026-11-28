@@ -15,12 +15,14 @@ import java.time.ZoneOffset;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.coderacer.backend.enums.Category;
 import org.coderacer.backend.enums.Difficulty;
 import org.coderacer.backend.enums.SnippetLifecycle;
 import org.coderacer.backend.enums.SoloAttemptState;
 import org.coderacer.backend.enums.UserRole;
 import org.coderacer.backend.exception.OneActiveAttemptConflictException;
+import org.coderacer.backend.exception.ProgressSequenceException;
 import org.coderacer.backend.exception.SoloAttemptNotActiveException;
 import org.coderacer.backend.exception.SoloAttemptNotFoundException;
 import org.coderacer.backend.exception.SoloAttemptOwnershipException;
@@ -37,6 +39,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.test.util.ReflectionTestUtils;
 
 @ExtendWith(MockitoExtension.class)
@@ -301,6 +304,86 @@ class SoloAttemptServiceTest {
 
     assertThat(result.attempt().getState()).isEqualTo(SoloAttemptState.COMPLETED);
     assertThat(result.attempt().getCpm()).isEqualTo(60);
+  }
+
+  @Test
+  void submitProgressReturnsRefreshedCompletedAttemptWhenLiveStateIsMissing() {
+    SoloAttempt active = newAttempt(now.minusSeconds(5));
+    active.activate();
+    SoloAttempt completed = newAttempt(now.minusSeconds(5));
+    completed.activate();
+    completed.complete(now, 5_000, 60);
+    when(soloAttemptRepository.findById(attemptId))
+        .thenReturn(Optional.of(active))
+        .thenReturn(Optional.of(active))
+        .thenReturn(Optional.of(completed));
+
+    ProgressResult result = service.submitProgress(attemptId, userId, 1, "h");
+
+    assertThat(result.attempt()).isSameAs(completed);
+    assertThat(result.acceptedOffset()).isEqualTo(5);
+    verify(soloAttemptRepository, never()).saveAndFlush(any());
+  }
+
+  @Test
+  void submitProgressInvalidatesActiveAttemptWhenLiveStateIsMissing() {
+    SoloAttempt attempt = newAttempt(now.minusSeconds(5));
+    attempt.activate();
+    when(soloAttemptRepository.findById(attemptId)).thenReturn(Optional.of(attempt));
+
+    SoloAttemptNotActiveException error =
+        assertThrows(
+            SoloAttemptNotActiveException.class,
+            () -> service.submitProgress(attemptId, userId, 1, "h"));
+
+    assertThat(error).hasMessage("Live progress state unavailable; attempt invalidated");
+    assertThat(attempt.getState()).isEqualTo(SoloAttemptState.INVALIDATED);
+    verify(soloAttemptRepository).saveAndFlush(attempt);
+  }
+
+  @Test
+  void submitProgressPropagatesSequenceErrorWhenAttemptIsStillActive() {
+    SoloAttempt attempt = newAttempt(now.minusSeconds(5));
+    attempt.activate();
+    attempt.recordProgress(2, 1, now.minusSeconds(1));
+    when(soloAttemptRepository.findById(attemptId)).thenReturn(Optional.of(attempt));
+
+    ProgressSequenceException error =
+        assertThrows(
+            ProgressSequenceException.class,
+            () -> service.submitProgress(attemptId, userId, 3, "l"));
+
+    assertThat(error).hasMessage("Expected sequence 2 but received 3");
+    assertThat(attempt.getState()).isEqualTo(SoloAttemptState.ACTIVE);
+    assertThat(attempt.getAcceptedOffset()).isEqualTo(2);
+    verify(soloAttemptRepository, never()).saveAndFlush(any());
+  }
+
+  @Test
+  void submitProgressClearsLiveStateAndReloadsAfterOptimisticLockConflict() {
+    SoloAttempt active = newAttempt(now.minusSeconds(5));
+    active.activate();
+    active.recordProgress(0, 0, now.minusSeconds(5));
+    SoloAttempt completed = newAttempt(now.minusSeconds(5));
+    completed.activate();
+    completed.complete(now, 4_000, 75);
+    completed.recordProgress(5, 1, now);
+
+    AtomicReference<SoloAttempt> storedAttempt = new AtomicReference<>(active);
+    when(soloAttemptRepository.findById(attemptId))
+        .thenAnswer(invocation -> Optional.of(storedAttempt.get()));
+    when(soloAttemptRepository.saveAndFlush(active))
+        .thenAnswer(
+            invocation -> {
+              storedAttempt.set(completed);
+              throw new OptimisticLockingFailureException("Another request completed the attempt");
+            });
+
+    ProgressResult result = service.submitProgress(attemptId, userId, 1, "hello");
+
+    assertThat(result.attempt()).isSameAs(completed);
+    assertThat(result.acceptedOffset()).isEqualTo(5);
+    assertThat(activeAttemptStateStore.get(attemptId)).isEmpty();
   }
 
   @Test
