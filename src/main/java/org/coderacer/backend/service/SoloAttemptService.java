@@ -4,6 +4,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import org.coderacer.backend.enums.SnippetLifecycle;
 import org.coderacer.backend.enums.SoloAttemptState;
@@ -99,8 +100,9 @@ public class SoloAttemptService {
         CanonicalText.toCodePoints(
             CanonicalText.canonicalizeLineEndings(attempt.getCodeSnippet().getSource()));
 
-    if (attempt.getState() == SoloAttemptState.COMPLETED) {
-      return new ProgressResult(attempt, canonicalCodePoints.length);
+    Optional<ProgressResult> completed = completedResult(attempt, canonicalCodePoints.length);
+    if (completed.isPresent()) {
+      return completed.get();
     }
 
     attempt = ensureActive(attempt, now);
@@ -128,9 +130,10 @@ public class SoloAttemptService {
   }
 
   private ProgressResult recoverMissingLiveState(UUID attemptId, UUID userId, int canonicalLength) {
-    SoloAttempt refreshed = getOwnedAttempt(attemptId, userId);
-    if (refreshed.getState() == SoloAttemptState.COMPLETED) {
-      return new ProgressResult(refreshed, canonicalLength);
+    Optional<ProgressResult> completed =
+        completedResult(getOwnedAttempt(attemptId, userId), canonicalLength);
+    if (completed.isPresent()) {
+      return completed.get();
     }
     lifecycleService.invalidate(attemptId);
     throw new SoloAttemptNotActiveException("Live progress state unavailable; attempt invalidated");
@@ -157,11 +160,8 @@ public class SoloAttemptService {
               now);
     } catch (ProgressSequenceException e) {
       // The other copy of this batch may have finished the race and cleared the state.
-      SoloAttempt finished = getOwnedAttempt(attempt.getId(), userId);
-      if (finished.getState() == SoloAttemptState.COMPLETED) {
-        return new ProgressResult(finished, canonicalCodePoints.length);
-      }
-      throw e;
+      return completedResult(getOwnedAttempt(attempt.getId(), userId), canonicalCodePoints.length)
+          .orElseThrow(() -> e);
     }
 
     if (progress.acceptedOffset() < canonicalCodePoints.length) {
@@ -169,6 +169,14 @@ public class SoloAttemptService {
     }
 
     return completeAttempt(attempt, userId, canonicalCodePoints.length, now);
+  }
+
+  private static Optional<ProgressResult> completedResult(
+      SoloAttempt attempt, int canonicalLength) {
+    if (attempt.getState() == SoloAttemptState.COMPLETED) {
+      return Optional.of(new ProgressResult(attempt, canonicalLength));
+    }
+    return Optional.empty();
   }
 
   private ProgressResult completeAttempt(
